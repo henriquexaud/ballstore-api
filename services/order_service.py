@@ -5,6 +5,7 @@ from repositories.financial_repository import FinancialRepository
 from services.product_service import ProductService
 from services.event_tracker import notify
 from models.database import db
+from sqlalchemy.exc import IntegrityError
 
 
 VALID_STATUS_TRANSITIONS = {
@@ -28,12 +29,12 @@ class OrderService:
         self.financial_repo = FinancialRepository()
         self.product_service = ProductService()
 
-    def list_orders(self, search=None, status=None, date_from=None):
-        orders = self.order_repo.get_all(search=search, status=status, date_from=date_from)
+    def list_orders(self, search=None, status=None, date_from=None, uuid=None):
+        orders = self.order_repo.get_all(search=search, status=status, date_from=date_from, uuid=uuid)
         return [o.to_dict() for o in orders]
 
-    def list_orders_paginated(self, page, per_page, search=None, status=None, date_from=None):
-        pagination = self.order_repo.get_all_paginated(page, per_page, search=search, status=status, date_from=date_from)
+    def list_orders_paginated(self, page, per_page, search=None, status=None, date_from=None, uuid=None):
+        pagination = self.order_repo.get_all_paginated(page, per_page, search=search, status=status, date_from=date_from, uuid=uuid)
         return {
             "items": [o.to_dict() for o in pagination.items],
             "total": pagination.total,
@@ -48,7 +49,12 @@ class OrderService:
             return None
         return order.to_dict()
 
-    def create_order(self, items, customer_name, customer_address):
+    def create_order(self, items, customer_name, customer_address, idempotency_key=None):
+        if idempotency_key:
+            existing = self.order_repo.get_by_idempotency_key(idempotency_key)
+            if existing:
+                return existing.to_dict(), None
+
         if not items:
             return None, "Carrinho vazio"
 
@@ -84,6 +90,7 @@ class OrderService:
                 total=total,
                 customer_name=customer_name,
                 customer_address=customer_address,
+                idempotency_key=idempotency_key,
             )
 
             desc_parts = [f"{i['quantity']}x {i['name']}" for i in items_data]
@@ -95,6 +102,13 @@ class OrderService:
             )
 
             db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            if idempotency_key:
+                existing = self.order_repo.get_by_idempotency_key(idempotency_key)
+                if existing:
+                    return existing.to_dict(), None
+            return None, "Erro interno ao criar pedido"
         except Exception:
             db.session.rollback()
             return None, "Erro interno ao criar pedido"
@@ -105,16 +119,23 @@ class OrderService:
 
         return order.to_dict(), None
 
-    def advance_status(self, order_id):
+    def advance_status(self, order_id, expected_status=None):
         order = self.order_repo.get_by_id(order_id)
         if not order:
             return None, "Pedido não encontrado"
+
+        if expected_status and order.status != expected_status:
+            return None, f"Status mudou para '{order.status}'. Recarregue e tente novamente."
 
         next_status = VALID_STATUS_TRANSITIONS.get(order.status)
         if not next_status:
             return None, f"Pedido já está no status final: {order.status}"
 
-        updated = self.order_repo.update_status(order_id, next_status)
+        updated = self.order_repo.claim_status(order_id, [order.status], next_status)
+        if not updated:
+            db.session.rollback()
+            current = self.order_repo.get_by_id(order_id)
+            return None, f"Status mudou para '{current.status}'. Recarregue e tente novamente."
         db.session.commit()
         notify("orders")
         return updated.to_dict(), None
@@ -141,10 +162,21 @@ class OrderService:
         if not order:
             return None, "Pedido não encontrado"
 
+        if order.status == "cancelado":
+            return order.to_dict(), None
+
         if order.status not in CANCELLABLE_STATUSES:
             return None, f"Pedido no status '{order.status}' não pode ser cancelado"
 
         try:
+            updated = self.order_repo.claim_status(order_id, CANCELLABLE_STATUSES, "cancelado")
+            if not updated:
+                db.session.rollback()
+                current = self.order_repo.get_by_id(order_id)
+                if current and current.status == "cancelado":
+                    return current.to_dict(), None
+                return None, f"Pedido no status '{current.status if current else '?'}' não pode ser cancelado"
+
             for item in order.items:
                 self.stock_repo.increment(item.product_id, item.quantity)
 
@@ -155,7 +187,6 @@ class OrderService:
                 description=f"Estorno - Cancelamento pedido {order.uuid[:8]}",
             )
 
-            updated = self.order_repo.update_status(order_id, "cancelado")
             db.session.commit()
         except Exception:
             db.session.rollback()
@@ -171,10 +202,21 @@ class OrderService:
         if not order:
             return None, "Pedido não encontrado"
 
+        if order.status == "devolvido":
+            return order.to_dict(), None
+
         if order.status != "entregue":
             return None, "Apenas pedidos entregues podem ser devolvidos"
 
         try:
+            updated = self.order_repo.claim_status(order_id, ["entregue"], "devolvido")
+            if not updated:
+                db.session.rollback()
+                current = self.order_repo.get_by_id(order_id)
+                if current and current.status == "devolvido":
+                    return current.to_dict(), None
+                return None, "Apenas pedidos entregues podem ser devolvidos"
+
             for item in order.items:
                 self.stock_repo.increment(item.product_id, item.quantity)
 
@@ -185,7 +227,6 @@ class OrderService:
                 description=f"Estorno - Devolução pedido {order.uuid[:8]}",
             )
 
-            updated = self.order_repo.update_status(order_id, "devolvido")
             db.session.commit()
         except Exception:
             db.session.rollback()

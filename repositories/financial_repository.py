@@ -1,5 +1,5 @@
 from models.database import db
-from models.entities import FinancialEntry
+from models.financial_entry import FinancialEntry
 
 
 class FinancialRepository:

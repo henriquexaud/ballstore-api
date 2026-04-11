@@ -1,5 +1,5 @@
 from models.database import db
-from models.entities import Product
+from models.product import Product
 from sqlalchemy.orm import joinedload
 
 

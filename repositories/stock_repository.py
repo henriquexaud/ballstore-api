@@ -1,5 +1,5 @@
 from models.database import db
-from models.entities import Stock
+from models.stock import Stock
 from sqlalchemy import text
 from sqlalchemy.orm import joinedload
 

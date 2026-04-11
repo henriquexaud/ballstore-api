@@ -1,7 +1,15 @@
+import argparse
+import os
+
 from flask import Flask
 from flask_cors import CORS
+from flasgger import Swagger
 from models.database import db
-from models.entities import Product, Stock, Order, OrderItem, FinancialEntry
+from models.product import Product
+from models.stock import Stock
+from models.order import Order
+from models.order_item import OrderItem
+from models.financial_entry import FinancialEntry
 from controllers.product_controller import product_bp
 from controllers.order_controller import order_bp
 from controllers.stock_controller import stock_bp
@@ -12,13 +20,147 @@ import random
 from datetime import datetime, timezone, timedelta
 
 
-def create_app():
+def create_app(seed_orders_on_start=False):
     app = Flask(__name__)
-    app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///ecomlogiserp.db"
+
+    db_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "db")
+    os.makedirs(db_dir, exist_ok=True)
+    db_path = os.path.join(db_dir, "ecomlogiserp.db")
+
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
     CORS(app)
     db.init_app(app)
+
+    swagger_template = {
+        "swagger": "2.0",
+        "info": {
+            "title": "Ballstore API",
+            "description": "API do ERP/Logística/E-commerce da Ballstore. Gerencia produtos, estoque, pedidos e movimentações financeiras.",
+            "version": "1.0.0",
+            "contact": {"name": "Ballstore"},
+        },
+        "basePath": "/",
+        "schemes": ["http"],
+        "tags": [
+            {"name": "Products", "description": "Catálogo de produtos e cálculo de frete"},
+            {"name": "Stock", "description": "Gestão de estoque"},
+            {"name": "Orders", "description": "Pedidos, fluxo de status e resoluções"},
+            {"name": "Financial", "description": "Movimentações financeiras"},
+            {"name": "Events", "description": "Eventos de atualização do sistema"},
+        ],
+        "definitions": {
+            "Product": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "example": 1},
+                    "name": {"type": "string", "example": "Bola de Futebol"},
+                    "price": {"type": "number", "format": "float", "example": 89.90},
+                    "volume_factor": {"type": "number", "format": "float", "example": 1.0},
+                    "image_url": {"type": "string", "example": "https://exemplo.com/bola.png"},
+                    "active": {"type": "boolean", "example": True},
+                },
+            },
+            "ProductInput": {
+                "type": "object",
+                "required": ["name", "price"],
+                "properties": {
+                    "name": {"type": "string", "example": "Bola de Futebol"},
+                    "price": {"type": "number", "format": "float", "example": 89.90},
+                    "volume_factor": {"type": "number", "format": "float", "example": 1.0},
+                    "image_url": {"type": "string", "example": "https://exemplo.com/bola.png"},
+                    "initial_stock": {"type": "integer", "example": 100},
+                },
+            },
+            "Stock": {
+                "type": "object",
+                "properties": {
+                    "product_id": {"type": "integer", "example": 1},
+                    "product_name": {"type": "string", "example": "Bola de Futebol"},
+                    "quantity": {"type": "integer", "example": 200},
+                },
+            },
+            "OrderItemInput": {
+                "type": "object",
+                "required": ["product_id", "quantity"],
+                "properties": {
+                    "product_id": {"type": "integer", "example": 1},
+                    "quantity": {"type": "integer", "example": 2},
+                },
+            },
+            "OrderInput": {
+                "type": "object",
+                "required": ["items", "customer_name", "customer_address"],
+                "properties": {
+                    "customer_name": {"type": "string", "example": "Carlos Silva"},
+                    "customer_address": {"type": "string", "example": "Rua das Flores, 100 - São Paulo"},
+                    "items": {"type": "array", "items": {"$ref": "#/definitions/OrderItemInput"}},
+                    "idempotency_key": {"type": "string", "example": "abc-123"},
+                },
+            },
+            "Order": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "example": 1},
+                    "uuid": {"type": "string", "example": "3f2a1b8c-..."},
+                    "customer_name": {"type": "string"},
+                    "customer_address": {"type": "string"},
+                    "freight": {"type": "number", "format": "float"},
+                    "total": {"type": "number", "format": "float"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["conferencia", "nota_fiscal", "etiqueta", "aguardando_resolucao", "pronto_envio", "enviado", "entregue", "cancelado", "devolvido"],
+                    },
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "updated_at": {"type": "string", "format": "date-time"},
+                    "items": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+            "FinancialEntry": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "order_id": {"type": "integer"},
+                    "type": {"type": "string", "enum": ["entrada", "saida"]},
+                    "amount": {"type": "number", "format": "float"},
+                    "description": {"type": "string"},
+                    "created_at": {"type": "string", "format": "date-time"},
+                },
+            },
+            "FinancialEntryInput": {
+                "type": "object",
+                "required": ["type", "amount"],
+                "properties": {
+                    "type": {"type": "string", "enum": ["entrada", "saida"], "example": "saida"},
+                    "amount": {"type": "number", "format": "float", "example": 150.00},
+                    "description": {"type": "string", "example": "Despesa com manutenção"},
+                    "order_id": {"type": "integer", "example": 10},
+                },
+            },
+            "Error": {
+                "type": "object",
+                "properties": {"error": {"type": "string"}},
+            },
+        },
+    }
+
+    swagger_config = {
+        "headers": [],
+        "specs": [
+            {
+                "endpoint": "apispec",
+                "route": "/apispec.json",
+                "rule_filter": lambda rule: True,
+                "model_filter": lambda tag: True,
+            }
+        ],
+        "static_url_path": "/flasgger_static",
+        "swagger_ui": True,
+        "specs_route": "/apidocs/",
+    }
+
+    Swagger(app, template=swagger_template, config=swagger_config)
 
     app.register_blueprint(product_bp)
     app.register_blueprint(order_bp)
@@ -28,16 +170,25 @@ def create_app():
 
     with app.app_context():
         db.create_all()
-        seed_data()
+        migrate_schema()
+        seed_base_data()
+        if seed_orders_on_start:
+            seed_orders()
 
     return app
 
 
-def seed_data():
+def migrate_schema():
+    cols = {row[1] for row in db.session.execute(db.text("PRAGMA table_info(orders)"))}
+    if "idempotency_key" not in cols:
+        db.session.execute(db.text("ALTER TABLE orders ADD COLUMN idempotency_key VARCHAR(64)"))
+        db.session.execute(db.text("CREATE UNIQUE INDEX IF NOT EXISTS ix_orders_idempotency_key ON orders(idempotency_key)"))
+        db.session.commit()
+
+
+def seed_base_data():
     if Product.query.count() > 0:
         return
-
-    random.seed(42)
 
     products = [
         Product(name="Bola de Futebol", price=89.90, volume_factor=1.0, image_url="https://img.icons8.com/emoji/96/soccer-ball-emoji.png"),
@@ -49,7 +200,19 @@ def seed_data():
 
     for p in products:
         db.session.add(Stock(product_id=p.id, quantity=200))
-    db.session.flush()
+
+    db.session.commit()
+
+
+def seed_orders():
+    if Order.query.count() > 0:
+        return
+
+    products = Product.query.all()
+    if not products:
+        return
+
+    random.seed(42)
 
     first_names = [
         "Carlos", "Ana", "Pedro", "Mariana", "Lucas", "Juliana", "Roberto", "Fernanda",
@@ -119,27 +282,6 @@ def seed_data():
         {"motivo": "WEBHOOK_FALHA", "descricao": "Falha no webhook de notificação ao marketplace", "sugerida": "Reenviar webhook manualmente ou via fila de retry", "categoria": "INTEGRACAO", "reprocessar": True},
     ]
     resolucao_idx = 0
-
-    manual_expenses = [
-        {"type": "saida", "amount": 4500.00, "description": "Aluguel do galpão - Março/2026", "days_ago": 35},
-        {"type": "saida", "amount": 4500.00, "description": "Aluguel do galpão - Abril/2026", "days_ago": 5},
-        {"type": "saida", "amount": 1200.00, "description": "Conta de energia elétrica", "days_ago": 20},
-        {"type": "saida", "amount": 850.00, "description": "Internet e telefonia", "days_ago": 18},
-        {"type": "saida", "amount": 3200.00, "description": "Fornecedor - Lote bolas de futebol", "days_ago": 40},
-        {"type": "saida", "amount": 2800.00, "description": "Fornecedor - Lote bolas de basquete", "days_ago": 38},
-        {"type": "saida", "amount": 2600.00, "description": "Fornecedor - Lote bolas de vôlei", "days_ago": 36},
-        {"type": "saida", "amount": 450.00, "description": "Material de embalagem", "days_ago": 25},
-        {"type": "saida", "amount": 320.00, "description": "Manutenção do sistema", "days_ago": 15},
-        {"type": "entrada", "amount": 1500.00, "description": "Venda balcão - lote corporativo", "days_ago": 22},
-    ]
-
-    for entry in manual_expenses:
-        db.session.add(FinancialEntry(
-            type=entry["type"],
-            amount=entry["amount"],
-            description=entry["description"],
-            created_at=now - timedelta(days=entry["days_ago"]),
-        ))
 
     for i in range(100):
         status = status_distribution[i]
@@ -256,5 +398,13 @@ def seed_data():
 
 
 if __name__ == "__main__":
-    app = create_app()
+    parser = argparse.ArgumentParser(description="Ballstore API")
+    parser.add_argument(
+        "--seed-orders",
+        action="store_true",
+        help="Popular o banco com ~100 pedidos de exemplo na inicialização",
+    )
+    args = parser.parse_args()
+
+    app = create_app(seed_orders_on_start=args.seed_orders)
     app.run(debug=True, port=5001)

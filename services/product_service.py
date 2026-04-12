@@ -1,4 +1,3 @@
-import math
 from repositories.product_repository import ProductRepository
 from repositories.stock_repository import StockRepository
 from services.event_tracker import notify
@@ -58,5 +57,5 @@ class ProductService:
             if not product:
                 return None
             total_volume += product.volume_factor * item["quantity"]
-        freight = FREIGHT_BASE_COST + (FREIGHT_PER_UNIT_VOLUME * math.ceil(total_volume))
+        freight = FREIGHT_BASE_COST + (FREIGHT_PER_UNIT_VOLUME * total_volume)
         return round(freight, 2)
